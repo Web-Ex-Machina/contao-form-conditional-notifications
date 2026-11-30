@@ -18,7 +18,22 @@
 			<source>Manage the conditions for this contact</source>
 			<target>Gérer les conditions pour ce contact</target>
 		</trans-unit>
-
+		<trans-unit id="tl_wem_form_conditional_notification.nc_notification.0">
+			<source>Notification</source>
+			<target>Notification</target>
+		</trans-unit>
+		<trans-unit id="tl_wem_form_conditional_notification.nc_notification.1">
+			<source>Select the notification to send</source>
+			<target>Selectionner la notification à envoyer</target>
+		</trans-unit>
+		<trans-unit id="tl_wem_form_conditional_notification.language.0">
+			<source>Language</source>
+			<target>Langue</target>
+		</trans-unit>
+		<trans-unit id="tl_wem_form_conditional_notification.language.1">
+			<source>You can specify which language to use here</source>
+			<target>Vous pouvez spécifier la langue à utiliser ici</target>
+		</trans-unit>
 		<trans-unit id="tl_wem_form_conditional_notification.tokens.0">
 			<source>Tokens (use form_*key* in the notification)</source>
 			<target>Tokens (utilisez form_*clé* dans la notification)</target>

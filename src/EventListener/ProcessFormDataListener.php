@@ -2,203 +2,173 @@
 
 declare(strict_types=1);
 
+/**
+ * Contao Form Conditional Notifications Bundle for Contao Open Source CMS
+ * @author     Web Ex Machina
+ * @see        https://github.com/Web-Ex-Machina/contao-form-conditional-notifications
+ */
+
 namespace WEM\FormConditionalNotificationsBundle\EventListener;
 
+use Codefog\HasteBundle\FileUploadNormalizer;
+use Contao\CoreBundle\DependencyInjection\Attribute\AsHook;
+use Contao\CoreBundle\Framework\ContaoFramework;
 use Contao\Form;
-use Contao\FormFieldModel;
-use Contao\System;
-use Exception;
-use NotificationCenter\Model\Notification;
-use WEM\FormConditionalNotificationsBundle\Model\Field as FieldModel;
-use WEM\FormConditionalNotificationsBundle\Model\Notification as NotificationModel;
+use Contao\StringUtil;
+use Psr\Log\LoggerInterface;
+use Symfony\Component\DependencyInjection\Attribute\Autowire;
+use Terminal42\NotificationCenterBundle\BulkyItem\FileItem;
+use Terminal42\NotificationCenterBundle\Config\ConfigLoader;
+use Terminal42\NotificationCenterBundle\Config\FormConfig;
+use Terminal42\NotificationCenterBundle\NotificationCenter;
+use Terminal42\NotificationCenterBundle\Parcel\Stamp\BulkyItemsStamp;
+use Terminal42\NotificationCenterBundle\Parcel\Stamp\FormConfigStamp;
+use WEM\FormConditionalNotificationsBundle\Condition\ConditionMatcher;
+use WEM\FormConditionalNotificationsBundle\Model\Notification;
 
+/**
+ * Sends the first conditional notification (in sorting order) whose conditions match the submitted data.
+ */
+#[AsHook('processFormData')]
 class ProcessFormDataListener
 {
-	public function __invoke(array $arrData, array $arrForm, ?array $arrFiles, array $arrLabels, Form $form): void
-	{
-		try {
-			// Check if we have an overide set up
-			if(0 === NotificationModel::countBy('pid', $form->id))
-				return;
-
-			// Then, check, in the sorting/priority order, if there is a match in the overides
-			$objRows = NotificationModel::findBy('pid', $form->id, ["order"=>"sorting ASC"]);
-			while($objRows->next()){
-				// Get all the conditions
-				$objConditions = FieldModel::findBy('pid', $objRows->id, ["order"=>"sorting ASC"]);
-				$blnSendNotification = true;
-
-				// If there is no conditions, we consider this as the default one and we must use it.
-				if($objConditions && 0 < $objConditions->count()){
-					// For each condition saved, check if the field sent match
-					while($objConditions->next()){
-						// Get the field model
-						$objField = FormFieldModel::findByPk($objConditions->field);
-
-						// You shall not be checked !
-						if(!$objField)
-							continue;
-
-						// Depending on the field type, there is maybe a special treatment
-						switch($objField->type){
-							case "select":
-							case "radio":
-							case "checkbox":
-								$arrConditionValues = deserialize($objConditions->value);
-
-								foreach($arrConditionValues as $strValue){
-									$arrConditionValue = explode("**", $strValue);
-
-									// If we want a group, we must check if the selected value is in the group
-									if($arrConditionValue[0] == "group"){
-										// First, find the correspondant key in the field options and use them to extract the possible options
-										$intStartKey = 0;
-										$arrOptions = [];
-										foreach(deserialize($objField->options) as $intKey => $arrOption){
-											// Start point of our available options
-											if(array_key_exists('group', $arrOption) && $arrOption['group'] && $arrOption['value'] == $arrConditionValue[1])
-												$intStartKey = $intKey;
-											// End point of our available options
-											else if($intStartKey > 0 && array_key_exists('group', $arrOption) && $arrOption['group'])
-												break;
-											// Add option to available ones
-											else if($intStartKey > 0)
-												$arrOptions[] = $arrOption['value'];
-										}
-									}
-									// Else, it's an option, and we add the plain value
-									else{
-										$arrOptions[] = $arrConditionValue[1];
-									}
-								}
-
-								// Then check if the value is in the available ones
-								if(!empty($arrOptions) && !in_array($arrData[$objField->name], $arrOptions)){
-									$blnSendNotification = false;
-									break(2); // I want to break threeeeeee (it was three before... sad...)
-								}
-
-							break;
-							default:
-								// Break the while loop if something is wrong
-								if($arrData[$objField->name] != $objConditions->value){
-									$blnSendNotification = false;
-									break(2);
-								}
-						}
-					}
-				}
-
-				// If all the conditions are satisfying, send the notification and break the loop
-				if($blnSendNotification){
-					// Get the notification
-					$objNotification = Notification::findByPk($objRows->nc_notification);
-
-					// Generate the tokens
-					$arrTokens = $this->generateTokens(
-		                (array) $arrData,
-		                (array) $arrForm,
-		                (array) $arrFiles,
-		                (array) $arrLabels,
-		                $objNotification->flatten_delimiter ?: ','
-		            );
-
-		            // Merge with the override ones
-		            $arrOverrideTokens = deserialize($objRows->tokens);
-
-		            if(is_array($arrOverrideTokens) && !empty($arrOverrideTokens)){
-		            	// Fallback if the saved keys
-		            	foreach($arrOverrideTokens as $arrToken){
-		            		if("form_" != substr($arrToken["key"], 0, 5))
-		            			$arrTokens["form_".$arrToken["key"]] = $arrToken['value'];
-		            		else
-		            			$arrTokens[$arrToken["key"]] = $arrToken['value'];
-		            	}
-
-		            	// And merge with the default one
-		            	$arrTokens = array_merge($arrTokens, $arrOverrideTokens);
-		            }
-
-					// And send the notification with the language wanted
-					if($objNotification->send($arrTokens, $objRows->language ?: $GLOBALS['TL_LANGUAGE']))
-						System::log(sprintf($GLOBALS['TL_LANG']['WEM']['FCN']['notificationSent'], $objNotification->id, $objRows->id), __METHOD__, "WEM_FCN");
-
-			         // And break the loop
-			        break;
-				}
-			}
-		}
-		catch(Exception $e){
-			System::log(vsprintf($GLOBALS['TL_LANG']['WEM']['FCN']['exceptionThrown'], [$e->getMessage(), $e->getTrace()]), __METHOD__, "WEM_FCN");
-		}
-	}
-
-	/**
-     * Generate the tokens
-     *
-     * @param array $arrData
-     * @param array $arrForm
-     * @param array $arrFiles
-     * @param array $arrLabels
-     * @param string $delimiter
-     *
-     * @return array
-     */
-    public function generateTokens(array $arrData, array $arrForm, array $arrFiles, array $arrLabels, $delimiter)
-    {
-        $arrTokens = array();
-        $arrTokens['raw_data'] = '';
-
-        foreach ($arrData as $k => $v) {
-            $this->flatten($v, 'form_'.$k, $arrTokens, $delimiter);
-            $arrTokens['formlabel_'.$k] = isset($arrLabels[$k]) ? $arrLabels[$k] : ucfirst($k);
-            $arrTokens['raw_data'] .= (isset($arrLabels[$k]) ? $arrLabels[$k] : ucfirst($k)) . ': ' . (is_array($v) ? implode(', ', $v) : $v) . "\n";
-        }
-
-        foreach ($arrForm as $k => $v) {
-            $this->flatten($v, 'formconfig_'.$k, $arrTokens, $delimiter);
-        }
-
-        // Administrator e-mail
-        $arrTokens['admin_email'] = $GLOBALS['TL_ADMIN_EMAIL'];
-
-        // Upload fields
-        foreach ($arrFiles as $fieldName => $file) {
-            $arrTokens['form_' . $fieldName] = Form::getFileUploadPathForToken($file);
-        }
-
-        return $arrTokens;
+    public function __construct(
+        private readonly ContaoFramework $framework,
+        private readonly ConditionMatcher $conditionMatcher,
+        private readonly NotificationCenter $notificationCenter,
+        private readonly FileUploadNormalizer $fileUploadNormalizer,
+        private readonly ConfigLoader $configLoader,
+        #[Autowire(service: 'monolog.logger.contao.general')]
+        private readonly LoggerInterface $logger,
+    ) {
     }
 
     /**
-     * Flatten input data, Simple Tokens can't handle arrays
-     *
-     * @param mixed  $varValue
-     * @param string $strKey
-     * @param array  $arrData
-     * @param string $strPattern
+     * @param array<string, mixed>      $submittedData
+     * @param array<string, mixed>      $formData
+     * @param array<string, mixed>|null $files
+     * @param array<string, mixed>      $labels
      */
-    public function flatten($varValue, $strKey, array &$arrData, $strPattern = ', ')
+    public function __invoke(array $submittedData, array $formData, array|null $files, array $labels, Form $form): void
     {
-        if (is_object($varValue)) {
-            return;
-        } elseif (!is_array($varValue)) {
-            $arrData[$strKey] = $varValue;
+        $notifications = $this->framework->getAdapter(Notification::class)->findBy('pid', (int) $form->id, [
+            'order' => 'sorting ASC',
+        ]);
+
+        if ($notifications === null) {
             return;
         }
 
-        $blnAssoc = array_is_assoc($varValue);
-        $arrValues = array();
+        foreach ($notifications as $notification) {
+            if (! $this->conditionMatcher->matches($notification, $submittedData)) {
+                continue;
+            }
 
-        foreach ($varValue as $k => $v) {
-            if ($blnAssoc || is_array($v)) {
-                $this->flatten($v, $strKey.'_'.$k, $arrData);
-            } else {
-                $arrData[$strKey.'_'.$v] = '1';
-                $arrValues[]             = $v;
+            try {
+                $this->sendNotification($notification, $submittedData, $formData, $files ?? [], $labels, $form);
+
+                $this->logger->info(\sprintf('The notification ID %s has been sent from the conditional notification ID %s', $notification->nc_notification, $notification->id));
+            } catch (\Throwable $e) {
+                $this->logger->error(\sprintf('Unable to send the conditional notification ID %s: %s', $notification->id, $e->getMessage()), [
+                    'exception' => $e,
+                ]);
+            }
+
+            return;
+        }
+    }
+
+    /**
+     * Tokens are built the same way as the Notification Center does for the form generator,
+     * then overridden by the ones configured on the conditional notification.
+     *
+     * @param array<string, mixed> $submittedData
+     * @param array<string, mixed> $formData
+     * @param array<string, mixed> $files
+     * @param array<string, mixed> $labels
+     */
+    private function sendNotification(Notification $notification, array $submittedData, array $formData, array $files, array $labels, Form $form): void
+    {
+        $tokens = [];
+        $rawData = [];
+        $rawDataFilled = [];
+        $bulkyItemVouchers = [];
+
+        foreach ($submittedData as $k => $v) {
+            // Skip the tokens that are not implodeable
+            if (\is_array($v)) {
+                foreach ($v as $vv) {
+                    if (! \is_scalar($vv)) {
+                        continue 2;
+                    }
+                }
+            }
+
+            $label = isset($labels[$k]) && \is_string($labels[$k]) ? StringUtil::decodeEntities($labels[$k]) : ucfirst((string) $k);
+            $line = $label . ': ' . (\is_array($v) ? implode(', ', $v) : $v);
+
+            $tokens['formlabel_' . $k] = $label;
+            $tokens['form_' . $k] = $v;
+            $rawData[] = $line;
+
+            if (\is_array($v) || (string) $v !== '') {
+                $rawDataFilled[] = $line;
             }
         }
 
-        $arrData[$strKey] = implode($strPattern, $arrValues);
+        foreach ($formData as $k => $v) {
+            $tokens['formconfig_' . $k] = \is_string($v) ? StringUtil::decodeEntities($v) : $v;
+        }
+
+        $tokens['raw_data'] = implode("\n", $rawData);
+        $tokens['raw_data_filled'] = implode("\n", $rawDataFilled);
+        $tokens['html_data'] = implode('<br>', $rawData);
+        $tokens['html_data_filled'] = implode('<br>', $rawDataFilled);
+
+        foreach ($this->fileUploadNormalizer->normalize($files) as $k => $normalizedFiles) {
+            $paths = [];
+            $vouchers = [];
+
+            foreach ($normalizedFiles as $file) {
+                $fileItem = \is_resource($file['stream'])
+                    ? FileItem::fromStream($file['stream'], $file['name'], $file['type'], $file['size'])
+                    : FileItem::fromPath($file['tmp_name'], $file['name'], $file['type'], $file['size']);
+
+                $vouchers[] = $this->notificationCenter->getBulkyItemStorage()->store($fileItem);
+                $paths[] = $file['tmp_name'];
+            }
+
+            $tokens['form_' . $k] = implode(',', $vouchers);
+            $tokens['file_' . $k] = implode(',', $paths);
+            $bulkyItemVouchers = [...$bulkyItemVouchers, ...$vouchers];
+        }
+
+        foreach (StringUtil::deserialize($notification->tokens, true) as $token) {
+            $key = (string) ($token['key'] ?? '');
+
+            if ($key === '') {
+                continue;
+            }
+
+            $tokens[str_starts_with($key, 'form_') ? $key : 'form_' . $key] = $token['value'] ?? '';
+        }
+
+        // Make sure we don't pass any objects as tokens
+        $tokens = array_filter($tokens, static fn (mixed $v): bool => ! \is_object($v));
+
+        $notificationId = (int) $notification->nc_notification;
+        $stamps = $this->notificationCenter->createBasicStampsForNotification($notificationId, $tokens, $notification->language ?: null);
+
+        if ($bulkyItemVouchers !== []) {
+            $stamps = $stamps->with(new BulkyItemsStamp($bulkyItemVouchers));
+        }
+
+        $formConfig = $this->configLoader->loadForm((int) $form->id);
+
+        if ($formConfig instanceof FormConfig) {
+            $stamps = $stamps->with(new FormConfigStamp($formConfig));
+        }
+
+        $this->notificationCenter->sendNotificationWithStamps($notificationId, $stamps);
     }
 }
